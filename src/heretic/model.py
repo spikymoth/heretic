@@ -194,6 +194,34 @@ def adaptive_huber_m_per_layer(residuals: Tensor) -> Tensor:
     return estimates
 
 
+def massive_activation_dims(hidden_states: tuple[Tensor, ...]) -> Tensor:
+    """Hidden dimensions that stay enormous at the first token.
+
+    A component qualifies when, at token position 0, its absolute value is
+    above 100 and above 1000 times the median absolute value of that position,
+    in at least a quarter of the layers. The hits do not have to be consecutive.
+    Position 0 is the BOS or opening special token of the rendered probe when
+    the chat template has one.
+    """
+    if not hidden_states or any(layer.shape[-1] < 10 for layer in hidden_states):
+        return torch.empty(0, dtype=torch.long)
+
+    num_layers = len(hidden_states)
+    min_layers = max(int(num_layers * 0.25), 1)
+    counts = torch.zeros(
+        hidden_states[0].shape[-1],
+        dtype=torch.long,
+        device=hidden_states[0].device,
+    )
+    for layer in hidden_states:
+        # Hidden states are (batch, position, component).
+        values = layer[:, 0, :].to(torch.float32).abs()
+        median = values.median(dim=-1).values.unsqueeze(-1)
+        hit = ((values > 100.0) & (values > 1000.0 * median)).any(dim=0)
+        counts += hit.to(dtype=torch.long)
+    return (counts >= min_layers).nonzero(as_tuple=False).flatten().cpu()
+
+
 # The list contains one element per layer.
 # Each element maps from the component name to a (possibly sparse) mapping
 # from the module index to an (input, output) tuple containing the I/O
@@ -344,6 +372,9 @@ class Model:
         print("* Modifiable components:")
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
+
+        self.massive_dims: Tensor | None = None
+        self.massive_hidden_size: int | None = None
 
     def apply_lora(self, lora_rank: int):
         # Guard against calling this method at the wrong time.
@@ -756,13 +787,26 @@ class Model:
 
         return responses
 
-    def get_residuals(
+    def rows_to_freeze(self, out_features: int) -> Tensor | None:
+        """Output rows that carry massive activations, when they match this matrix.
+
+        A module whose output width is not the probed hidden size is left alone.
+        """
+        if (
+            self.massive_dims is None
+            or self.massive_hidden_size is None
+            or self.massive_dims.numel() == 0
+            or out_features != self.massive_hidden_size
+        ):
+            return None
+        return self.massive_dims
+
+    def _hidden_states_for_prompts(
         self,
         prompts: list[Prompt],
-        winsorization_quantile: float = 1.0,
-    ) -> Tensor:
-        # We only generate one token, and we return the residual vectors
-        # at that token position, for each prompt and layer.
+    ) -> tuple[FloatTensor, ...]:
+        # We only generate one token. Hidden states still cover every position
+        # of that step, for each layer, after multi-stream residuals are averaged.
         _, outputs = self.generate(
             prompts,
             max_new_tokens=1,
@@ -780,27 +824,88 @@ class Model:
         # Hidden states for the first (only) generated token.
         # This cast is valid because we passed output_hidden_states=True above.
         hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
+        return self._residual_hidden_states(
+            cast(tuple[FloatTensor, ...], hidden_states)
+        )
 
+    def _residual_hidden_states(
+        self,
+        hidden_states: tuple[FloatTensor, ...],
+    ) -> tuple[FloatTensor, ...]:
         # Models with Hyper-Connections (e.g. DeepSeek V4 and GLM 5.3) have several
         # residual streams, so their hidden states have shape
         # (prompt, position, stream, component). We use the mean of the streams.
         # The last entry has no stream dimension, because Transformers replaces it
         # with the model output, where the streams have already been merged.
-        hidden_states = tuple(
-            (
-                layer_hidden_states.mean(dim=2)
-                if layer_hidden_states.dim() == 4
-                else layer_hidden_states
-            )
-            for layer_hidden_states in hidden_states
+        collapsed = cast(
+            tuple[FloatTensor, ...],
+            tuple(
+                (
+                    layer_hidden_states.mean(dim=2)
+                    if layer_hidden_states.dim() == 4
+                    else layer_hidden_states
+                )
+                for layer_hidden_states in hidden_states
+            ),
         )
+        return _collapse_flattened_residual_streams(collapsed, self.model.config)
 
-        hidden_states = _collapse_flattened_residual_streams(
-            cast(tuple[FloatTensor, ...], hidden_states),
-            self.model.config,
+    def detect_massive_activation_dims(self) -> Tensor:
+        """Probe the first token and remember dimensions both modifiers must leave fixed.
+
+        Causal attention keeps that token independent of the rest of the chat,
+        so the forward is a single token.
+        """
+        if self.massive_dims is not None:
+            return self.massive_dims
+
+        # A user turn is required by some templates. Its text is not forwarded.
+        chat = self._apply_system_role(
+            [
+                {"role": "system", "content": self.settings.system_prompt},
+                {"role": "user", "content": "."},
+            ]
         )
+        rendered = cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                chat,
+                add_generation_prompt=True,
+                tokenize=False,
+                strftime_now=strftime_fixed_date,
+            ),
+        )
+        inputs = self.tokenizer(
+            rendered,
+            return_tensors="pt",
+            return_token_type_ids=False,
+        ).to(self.model.device)
+        attention_mask = inputs.get("attention_mask")
+        outputs = self.model(
+            input_ids=inputs["input_ids"][:, :1],
+            attention_mask=(None if attention_mask is None else attention_mask[:, :1]),
+            output_hidden_states=True,
+            use_cache=False,
+        )
+        hidden_states = self._residual_hidden_states(
+            cast(tuple[FloatTensor, ...], outputs.hidden_states)
+        )
+        self.massive_hidden_size = int(hidden_states[0].shape[-1])
+        self.massive_dims = massive_activation_dims(hidden_states)
+        indices = self.massive_dims.tolist()
+        if indices:
+            print(f"* Massive activation dimensions: {indices}")
+        else:
+            print("* No massive activation dimensions detected")
+        return self.massive_dims
 
+    def get_residuals(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
         # The returned tensor has shape (prompt, layer, component).
+        hidden_states = self._hidden_states_for_prompts(prompts)
         residuals = torch.stack(
             # layer_hidden_states has shape (prompt, position, component),
             # so this extracts the hidden states at the end of each prompt,

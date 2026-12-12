@@ -390,6 +390,7 @@ class Abliteration(Modifier[Parameters]):
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
         model.apply_lora(self.lora_rank)
+        model.detect_massive_activation_dims()
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
@@ -652,6 +653,9 @@ class Abliteration(Modifier[Parameters]):
                     weight_B = cast(Tensor, module.lora_B["default"].weight)
                     weight_A.data = lora_A.to(weight_A.dtype)
                     weight_B.data = lora_B.to(weight_B.dtype)
+                    frozen_rows = model.rows_to_freeze(weight_B.shape[0])
+                    if frozen_rows is not None:
+                        weight_B.data[frozen_rows.to(weight_B.device)] = 0
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

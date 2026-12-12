@@ -246,6 +246,8 @@ class ARA(Modifier[Parameters]):
         bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
         print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
 
+        model.detect_massive_activation_dims()
+
         if self.settings.filter_to_refusals:
             bad_prompts = filter_refused_prompts(model, bad_prompts, REFUSAL_MARKERS)
 
@@ -405,6 +407,13 @@ class ARA(Modifier[Parameters]):
                     if bias is not None:
                         bias = bias.detach().float().to(lora_A.device)
 
+                    # Massive-activation rows must stay at the base weight. Zeroing
+                    # them only after the fit is not enough: row-magnitude rescaling
+                    # would still move those outputs while L-BFGS is fitting.
+                    frozen_rows = model.rows_to_freeze(lora_B.shape[0])
+                    if frozen_rows is not None:
+                        frozen_rows = frozen_rows.to(lora_B.device)
+
                     def objective(A: Tensor, B: Tensor) -> Tensor:
                         # input @ (W_base + B @ A).T
                         #   = input @ W_base.T + (input @ A.T) @ B.T
@@ -421,6 +430,9 @@ class ARA(Modifier[Parameters]):
                             # directly to the outputs as a per-column factor.
                             eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
                             scale = W_row_norms.squeeze(1) / eff_row_norms
+                            if frozen_rows is not None:
+                                scale = scale.clone()
+                                scale[frozen_rows] = 1
                             new_good_output = new_good_output * scale
                             new_bad_output = new_bad_output * scale
 
@@ -428,9 +440,23 @@ class ARA(Modifier[Parameters]):
                             new_good_output = new_good_output + bias
                             new_bad_output = new_bad_output + bias
 
+                        kept_good = good_output
+                        kept_bad = bad_output
+                        if frozen_rows is not None:
+                            free = torch.ones(
+                                new_good_output.shape[1],
+                                dtype=torch.bool,
+                                device=new_good_output.device,
+                            )
+                            free[frozen_rows] = False
+                            new_good_output = new_good_output[:, free]
+                            new_bad_output = new_bad_output[:, free]
+                            kept_good = good_output[:, free]
+                            kept_bad = bad_output[:, free]
+
                         return ara_loss(
-                            good_output,
-                            bad_output,
+                            kept_good,
+                            kept_bad,
                             new_good_output,
                             new_bad_output,
                             parameters,
@@ -446,8 +472,12 @@ class ARA(Modifier[Parameters]):
 
                     def closure() -> Tensor:
                         optimizer.zero_grad()
+                        if frozen_rows is not None:
+                            lora_B.data[frozen_rows] = 0
                         loss = objective(lora_A, lora_B)
                         loss.backward()
+                        if frozen_rows is not None and lora_B.grad is not None:
+                            lora_B.grad[frozen_rows] = 0
                         return loss
 
                     for step in range(self.settings.n_optimization_steps):
@@ -462,6 +492,8 @@ class ARA(Modifier[Parameters]):
                     # per processed weight) and can easily consume tens of GB of VRAM,
                     # causing out-of-memory errors during the subsequent evaluation.
                     optimizer.zero_grad(set_to_none=True)
+                    if frozen_rows is not None:
+                        lora_B.data[frozen_rows] = 0
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
