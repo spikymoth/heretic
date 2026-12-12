@@ -7,7 +7,7 @@ from typing import Any, Generic, Protocol, TypeVar, get_args
 
 from optuna import Trial
 from optuna.trial import FrozenTrial
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .config import (
     ModifierConfig,
@@ -17,7 +17,7 @@ from .config import (
 )
 from .model import Model
 from .plugin import Context, Plugin, load_plugin
-from .utils import print
+from .utils import print, print_validation_error
 
 
 class Serializable(Protocol):
@@ -140,9 +140,19 @@ def load_and_init_modifiers(
             "modifier",
             instance_name,
         )
-        modifier_settings: BaseModel | None = modifier_cls.validate_settings(
-            raw_settings
+        # Same key as the TOML table `[modifier.<Class>]` or `[modifier.<Class>_<instance>]`.
+        modifier_key = (
+            modifier_cls.__name__
+            if not instance_name
+            else f"{modifier_cls.__name__}_{instance_name}"
         )
+        try:
+            modifier_settings: BaseModel | None = modifier_cls.validate_settings(
+                raw_settings
+            )
+        except ValidationError as error:
+            print_validation_error(error, f"modifier.{modifier_key}")
+            raise SystemExit(1) from error
 
         modifier = modifier_cls(
             heretic_settings=settings,
@@ -150,12 +160,6 @@ def load_and_init_modifiers(
         )
 
         # External labeling key: ensures multiple instances can coexist.
-        # Uses underscore to match the TOML namespace format (`modifier.<Class>_<instance>`).
-        modifier_key = (
-            modifier_cls.__name__
-            if not instance_name
-            else f"{modifier_cls.__name__}_{instance_name}"
-        )
         if modifier_key in modifier_keys:
             raise ValueError(
                 f"Duplicate modifier instance name: {modifier_key}. "

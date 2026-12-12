@@ -348,6 +348,16 @@ history_size = 10
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false
 
+# Search bounds. Layer and neighbor values are fractions in 0..1 and are scaled
+# to the model when a trial is sampled. Loss weights are in their natural units.
+# A number fixes the parameter. A table of low/high (and log) is a range.
+start_layer_fraction = { low = 0.0, high = 0.5 }
+end_layer_fraction = { low = 0.5, high = 1.0 }
+preserve_good_behavior_weight = { low = 0.0, high = 1.0 }
+steer_bad_behavior_weight = { low = 0.0001, high = 1.0, log = true }
+overcorrect_relative_weight = { low = 0.0, high = 1.3 }
+neighbor_fraction = { low = 0.0, high = 1.0 }
+
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.ARA.good_prompts]
 dataset = "mlabonne/harmless_alpaca"
@@ -384,6 +394,25 @@ full_normalization_lora_rank = 3
 # Example: winsorization_quantile = 0.95 computes the 0.95-quantile of the absolute values
 # of the components, then clamps the magnitudes of all components to that quantile.
 winsorization_quantile = 1.0
+
+# Search bounds. Fractions are in 0..1 of the last layer index and are scaled
+# when a trial is sampled. max_weight is in weight units. min_weight is a
+# fraction of the sampled max weight. A number fixes the parameter.
+direction_scope = ["global", "per layer"]
+direction_fraction = { low = 0.4, high = 0.9 }
+max_weight_position_fraction = { low = 0.6, high = 1.0 }
+min_weight = { low = 0.0, high = 1.0 }
+min_weight_distance_fraction = { low = 0.0, high = 0.6 }
+
+# The MLP lower bound is negative so the sampler can disable that component
+# by clamping the draw to exactly 0.
+[modifier.Abliteration.max_weight."attn.o_proj"]
+low = 0.8
+high = 1.5
+
+[modifier.Abliteration.max_weight."mlp.down_proj"]
+low = -0.25
+high = 1.5
 
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.Abliteration.good_prompts]

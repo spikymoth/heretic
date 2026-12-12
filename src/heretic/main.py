@@ -110,6 +110,7 @@ from .utils import (
     load_prompts,
     print,
     print_memory_usage,
+    print_validation_error,
     upload_reproduce_folder,
 )
 
@@ -265,17 +266,7 @@ def run():
         # either on the command line or in the configuration file.
         settings = Settings()
     except ValidationError as error:
-        print(f"[red]Configuration contains [bold]{error.error_count()}[/] errors:[/]")
-
-        for error_details in error.errors():
-            print(
-                f"[bold]{error_details['loc'][0]}[/]: [yellow]{error_details['msg']}[/]"
-            )
-
-        print()
-        print(
-            "Run [bold]heretic --help[/] or see [bold]config.default.toml[/] for details about configuration parameters."
-        )
+        print_validation_error(error)
         return
 
     if settings.collect_reproducibles is not None:
@@ -303,9 +294,13 @@ def run():
 
         print()
 
-        settings = Settings.model_validate_init_only(
-            reproduction_information["settings"], settings
-        )
+        try:
+            settings = Settings.model_validate_init_only(
+                reproduction_information["settings"], settings
+            )
+        except ValidationError as error:
+            print_validation_error(error)
+            return
 
     if settings.seed is None:
         settings.seed = random.randint(0, 2**32 - 1)
@@ -438,9 +433,13 @@ def run():
             return
 
         if action == "continue":
-            settings = Settings.model_validate_init_only(
-                json.loads(existing_study.user_attrs["settings"]), settings
-            )
+            try:
+                settings = Settings.model_validate_init_only(
+                    json.loads(existing_study.user_attrs["settings"]), settings
+                )
+            except ValidationError as error:
+                print_validation_error(error)
+                return
         elif action == "restart":
             os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)

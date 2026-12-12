@@ -29,8 +29,10 @@ from optuna import Trial
 from optuna.study import StudyDirection
 from optuna.trial import FrozenTrial
 from psutil import Process
+from pydantic import ValidationError
 from questionary import Question
 from rich.console import Console
+from rich.markup import escape
 
 from .config import DatasetSpecification, Settings, SingleDatasetSpecification
 from .system import (
@@ -111,6 +113,49 @@ def format_duration(seconds: float) -> str:
         return f"{minutes}m {seconds}s"
     else:
         return f"{seconds}s"
+
+
+def format_validation_location(
+    location: tuple[Any, ...],
+    prefix: str = "",
+) -> str:
+    """Render a Pydantic error location as a configuration path.
+
+    Union member labels such as ``SingleDatasetSpecification`` and
+    ``list[SingleDatasetSpecification]`` are omitted. Keys that are not
+    identifiers, such as ``attn.o_proj``, are quoted.
+    """
+    rendered = prefix
+    for part in location:
+        if isinstance(part, str) and part != "[key]" and _is_union_member(part):
+            continue
+        if not isinstance(part, str):
+            rendered += f"[{part}]"
+        elif part == "[key]":
+            rendered += " (key error)"
+        elif part.isidentifier():
+            rendered += f".{part}" if rendered else part
+        else:
+            rendered += f'["{part}"]'
+    return rendered or "(root)"
+
+
+def _is_union_member(part: str) -> bool:
+    # Pydantic inserts the union alternative's type name or repr into `loc`.
+    return part[:1].isupper() or "[" in part
+
+
+def print_validation_error(error: ValidationError, prefix: str = "") -> None:
+    """Print configuration errors with the path to each invalid value."""
+    print(f"[red]Configuration contains [bold]{error.error_count()}[/] errors:[/]")
+    for detail in error.errors():
+        location = format_validation_location(detail["loc"], prefix)
+        print(f"[bold]{escape(location)}[/]: [yellow]{escape(detail['msg'])}[/]")
+    print()
+    print(
+        "Run [bold]heretic --help[/] or see [bold]config.default.toml[/] "
+        "for details about configuration parameters."
+    )
 
 
 def format_exception(error: Exception) -> str:

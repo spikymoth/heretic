@@ -21,6 +21,17 @@ from torch import Tensor
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.parameters import (
+    CategoricalSpec,
+    ComponentFloatSpec,
+    FloatRange,
+    FloatSpec,
+    floored_distance,
+    resolve_component,
+    scale_range,
+    suggest_categorical,
+    suggest_float,
+)
 from heretic.utils import format_dataset_specification, print
 
 
@@ -133,6 +144,55 @@ class Settings(BaseModel):
         ),
     )
 
+    direction_scope: CategoricalSpec = Field(
+        default=["global", "per layer"],
+        description=(
+            "Direction scopes the sampler may choose. "
+            '"global" uses one interpolated layer for every component. '
+            '"per layer" uses each layer\'s own direction.'
+        ),
+    )
+
+    direction_fraction: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.4, high=0.9),
+        description=(
+            "Fraction of the last layer index from which a global direction is taken. "
+            "Sampled even when the scope is per layer, so the search space stays fixed."
+        ),
+    )
+
+    max_weight: ComponentFloatSpec = Field(
+        default_factory=lambda: cast(
+            dict[str, FloatRange | float],
+            {
+                "attn.o_proj": FloatRange(low=0.8, high=1.5),
+                "mlp.down_proj": FloatRange(low=-0.25, high=1.5),
+            },
+        ),
+        description=(
+            "Range of the peak ablation weight, in weight units rather than a fraction of the model. "
+            "The MLP lower bound is negative so the sampler can land on exactly 0 after clamping."
+        ),
+    )
+
+    max_weight_position_fraction: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.6, high=1.0),
+        description="Fraction of the last layer index at which the peak weight is applied.",
+    )
+
+    min_weight: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=1.0),
+        description="Floor of the ablation tent, as a fraction of the sampled max weight.",
+    )
+
+    min_weight_distance_fraction: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=0.6),
+        description=(
+            "Fraction of the last layer index across which the weight falls from max_weight to min_weight. "
+            "The distance is floored at one layer."
+        ),
+    )
+
 
 class Abliteration(Modifier[Parameters]):
     settings: Settings
@@ -227,12 +287,10 @@ class Abliteration(Modifier[Parameters]):
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
 
-        direction_scope = trial.suggest_categorical(
+        direction_scope = suggest_categorical(
+            trial,
             "direction_scope",
-            [
-                "global",
-                "per layer",
-            ],
+            self.settings.direction_scope,
         )
 
         last_layer_index = len(model.get_layers()) - 1
@@ -244,10 +302,10 @@ class Abliteration(Modifier[Parameters]):
         # Note that we always sample this parameter even though we only need it for
         # the "global" direction scope. The reason is that multivariate TPE doesn't
         # work with conditional or variable-range parameters.
-        direction_index = trial.suggest_float(
+        direction_index = suggest_float(
+            trial,
             "direction_index",
-            0.4 * last_layer_index,
-            0.9 * last_layer_index,
+            scale_range(self.settings.direction_fraction, last_layer_index),
         )
 
         if direction_scope == "per layer":
@@ -267,32 +325,45 @@ class Abliteration(Modifier[Parameters]):
             # removing refusals and tends to damage model intelligence more than
             # ablating the attention output, so on many models the optimum is to leave
             # it (mostly) untouched. See issue #202.
-            max_weight_lower_bound = -0.25 if component == "mlp.down_proj" else 0.8
             max_weight = max(
                 0.0,
-                trial.suggest_float(
+                suggest_float(
+                    trial,
                     f"{component}.max_weight",
-                    max_weight_lower_bound,
-                    1.5,
+                    resolve_component(self.settings.max_weight, component),
                 ),
             )
-            max_weight_position = trial.suggest_float(
+            max_weight_position = suggest_float(
+                trial,
                 f"{component}.max_weight_position",
-                0.6 * last_layer_index,
-                1.0 * last_layer_index,
+                scale_range(
+                    resolve_component(
+                        self.settings.max_weight_position_fraction,
+                        component,
+                    ),
+                    last_layer_index,
+                ),
             )
             # For sampling purposes, min_weight is expressed as a fraction of max_weight,
             # again because multivariate TPE doesn't support variable-range parameters.
             # The value is transformed into the actual min_weight value below.
-            min_weight = trial.suggest_float(
+            min_weight = suggest_float(
+                trial,
                 f"{component}.min_weight",
-                0.0,
-                1.0,
+                resolve_component(self.settings.min_weight, component),
             )
-            min_weight_distance = trial.suggest_float(
-                f"{component}.min_weight_distance",
-                1.0,
-                max(0.6 * last_layer_index, 1.0),
+            min_weight_distance = floored_distance(
+                suggest_float(
+                    trial,
+                    f"{component}.min_weight_distance",
+                    scale_range(
+                        resolve_component(
+                            self.settings.min_weight_distance_fraction,
+                            component,
+                        ),
+                        last_layer_index,
+                    ),
+                )
             )
 
             weight_distributions[component] = WeightDistribution(

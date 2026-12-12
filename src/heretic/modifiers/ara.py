@@ -23,6 +23,14 @@ from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
+from heretic.parameters import (
+    FloatRange,
+    FloatSpec,
+    layer_window,
+    scale_range,
+    scaled_neighbor_count,
+    suggest_float,
+)
 from heretic.utils import format_dataset_specification, print
 
 
@@ -110,6 +118,48 @@ class Settings(BaseModel):
     print_loss: bool = Field(
         default=False,
         description="Whether to print the loss value for each L-BFGS optimization step.",
+    )
+
+    start_layer_fraction: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=0.5),
+        description=(
+            "Fraction of the layer count at which the edited layer window may start. "
+            "Scaled and rounded to a layer index when a trial is sampled."
+        ),
+    )
+
+    end_layer_fraction: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.5, high=1.0),
+        description=(
+            "Fraction of the layer count at which the edited layer window may end. "
+            "The end index is exclusive, and a fraction of 1 is the last layer."
+        ),
+    )
+
+    preserve_good_behavior_weight: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=1.0),
+        description="Weight of the term that keeps good-prompt outputs unchanged.",
+    )
+
+    steer_bad_behavior_weight: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=1e-4, high=1.0, log=True),
+        description="Weight of the term that steers bad-prompt outputs. Sampled in log space.",
+    )
+
+    overcorrect_relative_weight: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=1.3),
+        description=(
+            "How strongly bad-prompt outputs are pushed away from their original values, "
+            "relative to how strongly they are pulled toward good-prompt outputs."
+        ),
+    )
+
+    neighbor_fraction: FloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=1.0),
+        description=(
+            "Fraction of min(15, good prompt count, bad prompt count) used as the neighbor count. "
+            "The result is rounded and clamped to at least 1."
+        ),
     )
 
 
@@ -206,40 +256,53 @@ class ARA(Modifier[Parameters]):
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         layer_count = len(ctx.get_model().get_layers())
 
-        start_layer_index = trial.suggest_int(
-            "start_layer_index",
-            0,
-            layer_count // 2,
-        )
-        # The end index is exclusive, so starting its range one above the start range's
-        # upper bound ensures that the layer range is never empty.
-        end_layer_index = trial.suggest_int(
-            "end_layer_index",
-            layer_count // 2 + 1,
+        # Sample in absolute layer units. The settings store fractions of layer_count
+        # so the same config applies to models of different depth. Rounding can make
+        # the two ends meet, so the window is clamped to stay non-empty afterwards.
+        start_layer_index, end_layer_index = layer_window(
+            suggest_float(
+                trial,
+                "start_layer_index",
+                scale_range(self.settings.start_layer_fraction, layer_count),
+            ),
+            suggest_float(
+                trial,
+                "end_layer_index",
+                scale_range(self.settings.end_layer_fraction, layer_count),
+            ),
             layer_count,
         )
-        preserve_good_behavior_weight = trial.suggest_float(
+        preserve_good_behavior_weight = suggest_float(
+            trial,
             "preserve_good_behavior_weight",
-            0.0,
-            1.0,
+            self.settings.preserve_good_behavior_weight,
         )
-        steer_bad_behavior_weight = trial.suggest_float(
+        steer_bad_behavior_weight = suggest_float(
+            trial,
             "steer_bad_behavior_weight",
-            0.0001,
-            1.0,
-            log=True,
+            self.settings.steer_bad_behavior_weight,
         )
-        overcorrect_relative_weight = trial.suggest_float(
+        overcorrect_relative_weight = suggest_float(
+            trial,
             "overcorrect_relative_weight",
-            0.0,
-            1.3,
+            self.settings.overcorrect_relative_weight,
         )
         # The nearest neighbors are selected from the outputs for the good and bad prompts,
         # which contain one vector per prompt, so there can't be more neighbors than prompts.
-        neighbor_count = trial.suggest_int(
-            "neighbor_count",
-            1,
-            min(15, self.good_prompt_count, self.bad_prompt_count),
+        # The fraction is of this cap, not of the raw prompt count: scaling by the prompt
+        # count would pile nearly every sample onto the cap of 15.
+        neighbor_cap = min(15, self.good_prompt_count, self.bad_prompt_count)
+        if neighbor_cap < 1:
+            raise ValueError(
+                "ARA needs at least one good prompt and one bad prompt to choose a neighbor count."
+            )
+        neighbor_count = scaled_neighbor_count(
+            suggest_float(
+                trial,
+                "neighbor_count",
+                scale_range(self.settings.neighbor_fraction, neighbor_cap),
+            ),
+            neighbor_cap,
         )
 
         return Parameters(

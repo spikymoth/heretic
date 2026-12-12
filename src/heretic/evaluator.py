@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from optuna.study import StudyDirection
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .config import DatasetSpecification, ScorerConfig, Settings
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
 from .scorer import Score, Scorer
-from .utils import parse_study_direction, print
+from .utils import parse_study_direction, print, print_validation_error
 
 
 @dataclass
@@ -74,9 +74,19 @@ class Evaluator:
                 "scorer",
                 instance_name,
             )
-            scorer_settings: BaseModel | None = scorer_cls.validate_settings(
-                raw_settings
+            # Same key as the TOML table `[scorer.<Class>]` or `[scorer.<Class>_<instance>]`.
+            scorer_key = (
+                scorer_cls.__name__
+                if not instance_name
+                else f"{scorer_cls.__name__}_{instance_name}"
             )
+            try:
+                scorer_settings: BaseModel | None = scorer_cls.validate_settings(
+                    raw_settings
+                )
+            except ValidationError as error:
+                print_validation_error(error, f"scorer.{scorer_key}")
+                raise SystemExit(1) from error
 
             scorer = scorer_cls(
                 heretic_settings=self.settings,
@@ -84,12 +94,6 @@ class Evaluator:
             )
 
             # External labeling key: ensures multiple instances can coexist.
-            # Uses underscore to match the TOML namespace format (`scorer.<Class>_<instance>`).
-            scorer_key = (
-                scorer_cls.__name__
-                if not instance_name
-                else f"{scorer_cls.__name__}_{instance_name}"
-            )
             if scorer_key in scorer_keys:
                 raise ValueError(
                     f"Duplicate scorer instance name: {scorer_key}. "
