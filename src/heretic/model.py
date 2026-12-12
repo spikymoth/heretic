@@ -5,7 +5,7 @@ import math
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model
@@ -227,6 +227,42 @@ def massive_activation_dims(hidden_states: tuple[Tensor, ...]) -> Tensor:
 # from the module index to an (input, output) tuple containing the I/O
 # tensors of shape (prompt, component).
 ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
+
+BatchResult = TypeVar("BatchResult")
+
+
+def map_batches(
+    items: list[Any],
+    batch_size: int,
+    function: Callable[[list[Any]], BatchResult],
+) -> list[BatchResult]:
+    """Call `function` on batches, halving the batch after an out-of-memory error.
+
+    The failed batch and everything after it are retried. A failure at batch
+    size 1 is raised. Cached tensors are freed after every attempt.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+
+    results: list[BatchResult] = []
+    pending = items
+    while pending:
+        batches = batchify(pending, batch_size)
+        for index, batch in enumerate(batches):
+            try:
+                results.append(function(batch))
+            except torch.OutOfMemoryError:
+                empty_cache()
+                if batch_size == 1:
+                    raise
+                batch_size //= 2
+                pending = [item for group in batches[index:] for item in group]
+                print(f"Out of memory, retrying with batch size {batch_size}")
+                break
+            empty_cache()
+        else:
+            break
+    return results
 
 
 class Model:
@@ -781,18 +817,16 @@ class Model:
         skip_special_tokens: bool = False,
         **kwargs: Any,
     ) -> list[str]:
-        responses = []
-
-        for batch in batchify(prompts, self.settings.batch_size):
-            responses.extend(
-                self.get_responses(
-                    batch,
-                    skip_special_tokens=skip_special_tokens,
-                    **kwargs,
-                )
-            )
-
-        return responses
+        grouped = map_batches(
+            prompts,
+            self.settings.batch_size,
+            lambda batch: self.get_responses(
+                batch,
+                skip_special_tokens=skip_special_tokens,
+                **kwargs,
+            ),
+        )
+        return [response for batch in grouped for response in batch]
 
     def rows_to_freeze(self, out_features: int) -> Tensor | None:
         """Output rows that carry massive activations, when they match this matrix.
@@ -948,16 +982,14 @@ class Model:
         prompts: list[Prompt],
         winsorization_quantile: float = 1.0,
     ) -> Tensor:
-        residuals = []
-
-        for batch in batchify(prompts, self.settings.batch_size):
-            residuals.append(
-                self.get_residuals(
-                    batch,
-                    winsorization_quantile=winsorization_quantile,
-                )
-            )
-
+        residuals = map_batches(
+            prompts,
+            self.settings.batch_size,
+            lambda batch: self.get_residuals(
+                batch,
+                winsorization_quantile=winsorization_quantile,
+            ),
+        )
         return torch.cat(residuals, dim=0)
 
     def get_residuals_mean(
@@ -980,21 +1012,21 @@ class Model:
         running_sum = None
         total_count = 0
 
-        for batch in batchify(prompts, self.settings.batch_size):
+        def accumulate(batch: list[Prompt]) -> None:
+            nonlocal running_sum, total_count
             batch_residuals = self.get_residuals(
                 batch,
                 winsorization_quantile=winsorization_quantile,
             )
-
             # Accumulate in high precision on CPU to reduce peak VRAM usage.
             batch_sum = batch_residuals.sum(dim=0, dtype=torch.float64).cpu()
-
             if running_sum is None:
                 running_sum = batch_sum
             else:
                 running_sum += batch_sum
-
             total_count += batch_residuals.shape[0]
+
+        map_batches(prompts, self.settings.batch_size, accumulate)
 
         assert running_sum is not None
 
@@ -1051,23 +1083,24 @@ class Model:
 
         hook_handles: list[RemovableHandle] = []
 
-        for layer_index in range(len(self.get_layers())):
-            for component, modules in self.get_layer_modules(layer_index).items():
-                for module_index, module in enumerate(modules):
-                    hook_handles.append(
-                        module.register_forward_hook(
-                            get_hook(layer_index, component, module_index)
+        try:
+            for layer_index in range(len(self.get_layers())):
+                for component, modules in self.get_layer_modules(layer_index).items():
+                    for module_index, module in enumerate(modules):
+                        hook_handles.append(
+                            module.register_forward_hook(
+                                get_hook(layer_index, component, module_index)
+                            )
                         )
-                    )
 
-        self.generate(
-            prompts,
-            max_new_tokens=1,
-            use_cache=False,
-        )
-
-        for hook_handle in hook_handles:
-            hook_handle.remove()
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+                use_cache=False,
+            )
+        finally:
+            for hook_handle in hook_handles:
+                hook_handle.remove()
 
         return module_io
 
@@ -1081,10 +1114,11 @@ class Model:
         # can depend on the prompt (in particular for MoE models).
         # In practice, inhomogeneous results should be very rare, but to be fully
         # generic, this logic is required.
-        module_io_batches: list[ModuleIO] = [
-            self.get_module_io(batch)
-            for batch in batchify(prompts, self.settings.batch_size)
-        ]
+        module_io_batches = map_batches(
+            prompts,
+            self.settings.batch_size,
+            self.get_module_io,
+        )
 
         module_io: ModuleIO = []
 
@@ -1160,11 +1194,11 @@ class Model:
         return logits
 
     def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
-        logits = []
-
-        for batch in batchify(prompts, self.settings.batch_size):
-            logits.append(self.get_logits(batch))
-
+        logits = map_batches(
+            prompts,
+            self.settings.batch_size,
+            self.get_logits,
+        )
         return torch.cat(logits, dim=0)
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:

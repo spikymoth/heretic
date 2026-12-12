@@ -483,6 +483,7 @@ def run():
                 responses = model.get_responses(prompts)
                 end_time = time.perf_counter()
             except Exception as error:
+                empty_cache()
                 if batch_size == 1:
                     # Even a batch size of 1 already fails.
                     # We cannot recover from this.
