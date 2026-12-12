@@ -224,9 +224,13 @@ class Evaluator:
         `get_objective_names()` and `get_objective_directions()`.
         """
         score_by_name = {name: score for name, score in scores}
-        return tuple(
-            score_by_name[entry.name].value for entry in self._objective_entries()
-        )
+        values: list[float] = []
+        for entry in self._objective_entries():
+            objective = score_by_name[entry.name].objective_value
+            values.append(
+                score_by_name[entry.name].value if objective is None else objective
+            )
+        return tuple(values)
 
     def get_objective_directions(self) -> list[StudyDirection]:
         """Get optimization directions for objectives."""

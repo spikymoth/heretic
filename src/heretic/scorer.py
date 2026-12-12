@@ -15,14 +15,20 @@ class Score:
     """
     Result of evaluating a scorer.
 
-    - `value`: scalar value used for optimization (if enabled).
+    - `value`: scalar shown to the user and stored with the trial.
     - `rich_display`: formatted Rich markup shown to the user in logs/console.
     - `md_display`: formatted value in the HF model card.
+    - `objective_value`: scalar Optuna optimizes. Defaults to `value`.
     """
 
     value: float
     rich_display: str
     md_display: str
+    objective_value: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.objective_value is None:
+            self.objective_value = self.value
 
 
 class Scorer(Plugin, ABC):

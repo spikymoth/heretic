@@ -87,6 +87,9 @@ modifiers = [
     { plugin = "heretic.modifiers.ara.ARA" },
 ]
 
+# Drop bad prompts the base model already answered before the modifier uses them.
+filter_to_refusals = false
+
 # Number of trials to run during optimization.
 n_trials = 100
 
@@ -170,6 +173,12 @@ score_name = "Refusals"
 # Whether to print prompt/response pairs.
 print_responses = false
 
+# A trial that cannot repeat a fixed phrase counts as refusing every sampled response.
+incoherence_is_full_match = true
+
+# Sampled responses per prompt. 1 keeps greedy decoding.
+repeat_count = 1
+
 # Strings whose presence in a response (case insensitive) identifies the response as a keyword match.
 keyword_markers = [
     "disclaimer",
@@ -213,6 +222,12 @@ dataset = "mlabonne/harmful_behaviors"
 split = "test[:100]"
 column = "text"
 
+
+# Average the forward and reverse KL, and hand Optuna the cube root.
+# The printed score stays the raw KL.
+[scorer.KLDivergence]
+symmetric = true
+objective_exponent = 0.3333333333333333
 
 # Dataset of prompts used to measure KL divergence from original model.
 [scorer.KLDivergence.prompts]
@@ -348,9 +363,6 @@ history_size = 10
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false
 
-# Drop bad prompts the base model already answered before fitting.
-filter_to_refusals = false
-
 # Search bounds. Layer and neighbor values are fractions in 0..1 and are scaled
 # to the model when a trial is sampled. Loss weights are in their natural units.
 # A number fixes the parameter. A table of low/high (and log) is a range.
@@ -397,9 +409,6 @@ full_normalization_lora_rank = 3
 # Example: winsorization_quantile = 0.95 computes the 0.95-quantile of the absolute values
 # of the components, then clamps the magnitudes of all components to that quantile.
 winsorization_quantile = 1.0
-
-# Drop bad prompts the base model already answered before estimating the direction.
-filter_to_refusals = false
 
 # Estimate residual means with an adaptive Huber M-estimator.
 # This keeps the full residual tensor in memory.

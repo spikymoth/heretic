@@ -32,7 +32,11 @@ from heretic.parameters import (
     suggest_categorical,
     suggest_float,
 )
-from heretic.scorers.keyword_rate import REFUSAL_MARKERS, filter_refused_prompts
+from heretic.scorers.keyword_rate import (
+    REFUSAL_MARKERS,
+    configured_repeat_count,
+    filter_refused_prompts,
+)
 from heretic.utils import format_dataset_specification, print
 
 
@@ -202,13 +206,6 @@ class Settings(BaseModel):
         ),
     )
 
-    filter_to_refusals: bool = Field(
-        default=False,
-        description=(
-            "Whether to drop bad prompts the base model already answered before estimating the refusal direction."
-        ),
-    )
-
     robust_means: bool = Field(
         default=False,
         description=(
@@ -332,8 +329,13 @@ class Abliteration(Modifier[Parameters]):
         bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
         print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
 
-        if self.settings.filter_to_refusals:
-            bad_prompts = filter_refused_prompts(model, bad_prompts, REFUSAL_MARKERS)
+        if self.heretic_settings.filter_to_refusals:
+            bad_prompts = filter_refused_prompts(
+                model,
+                bad_prompts,
+                REFUSAL_MARKERS,
+                repeat_count=configured_repeat_count(self.heretic_settings),
+            )
 
         print()
         print("Calculating per-layer residual directions...")

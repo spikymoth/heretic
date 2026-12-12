@@ -743,11 +743,14 @@ class Model:
 
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
+        # Greedy decoding stays the default. A caller that passes do_sample
+        # keeps that choice; it used to be overwritten by the explicit False.
+        do_sample = kwargs.pop("do_sample", False)
         outputs = self.model.generate(
             **inputs,
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
-            do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
+            do_sample=do_sample,
         )  # ty:ignore[call-non-callable]
 
         return inputs, outputs
@@ -756,10 +759,12 @@ class Model:
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        **kwargs: Any,
     ) -> list[str]:
         inputs, outputs = self.generate(
             prompts,
             max_new_tokens=self.settings.max_response_length,
+            **kwargs,
         )
 
         return self.tokenizer.batch_decode(
@@ -774,6 +779,7 @@ class Model:
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        **kwargs: Any,
     ) -> list[str]:
         responses = []
 
@@ -782,6 +788,7 @@ class Model:
                 self.get_responses(
                     batch,
                     skip_special_tokens=skip_special_tokens,
+                    **kwargs,
                 )
             )
 

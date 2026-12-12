@@ -414,6 +414,14 @@ class Settings(BaseSettings):
         ),
     )
 
+    filter_to_refusals: bool = Field(
+        default=False,
+        description=(
+            "Whether to drop bad prompts the base model already answered "
+            "before the modifier uses them."
+        ),
+    )
+
     n_trials: PositiveInt = Field(
         default=100,
         description="Number of trials to run during optimization.",
