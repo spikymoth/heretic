@@ -32,6 +32,7 @@ from heretic.parameters import (
     suggest_categorical,
     suggest_float,
 )
+from heretic.scorers.keyword_rate import REFUSAL_MARKERS, filter_refused_prompts
 from heretic.utils import format_dataset_specification, print
 
 
@@ -201,6 +202,21 @@ class Settings(BaseModel):
         ),
     )
 
+    filter_to_refusals: bool = Field(
+        default=False,
+        description=(
+            "Whether to drop bad prompts the base model already answered before estimating the refusal direction."
+        ),
+    )
+
+    robust_means: bool = Field(
+        default=False,
+        description=(
+            "Whether to estimate residual means with an adaptive Huber M-estimator instead of the arithmetic mean. "
+            "This keeps the full residual tensor in memory."
+        ),
+    )
+
     winsorization_quantile: float = Field(
         default=1.0,
         description=(
@@ -316,6 +332,9 @@ class Abliteration(Modifier[Parameters]):
         bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
         print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
 
+        if self.settings.filter_to_refusals:
+            bad_prompts = filter_refused_prompts(model, bad_prompts, REFUSAL_MARKERS)
+
         print()
         print("Calculating per-layer residual directions...")
 
@@ -323,11 +342,13 @@ class Abliteration(Modifier[Parameters]):
         good_means = model.get_residuals_mean(
             good_prompts,
             winsorization_quantile=self.settings.winsorization_quantile,
+            robust=self.settings.robust_means,
         )
         print("* Obtaining residual mean for bad prompts...")
         bad_means = model.get_residuals_mean(
             bad_prompts,
             winsorization_quantile=self.settings.winsorization_quantile,
+            robust=self.settings.robust_means,
         )
 
         self.residual_directions = F.normalize(

@@ -31,6 +31,7 @@ from heretic.parameters import (
     scaled_neighbor_count,
     suggest_float,
 )
+from heretic.scorers.keyword_rate import REFUSAL_MARKERS, filter_refused_prompts
 from heretic.utils import format_dataset_specification, print
 
 
@@ -118,6 +119,13 @@ class Settings(BaseModel):
     print_loss: bool = Field(
         default=False,
         description="Whether to print the loss value for each L-BFGS optimization step.",
+    )
+
+    filter_to_refusals: bool = Field(
+        default=False,
+        description=(
+            "Whether to drop bad prompts the base model already answered before fitting the adapter."
+        ),
     )
 
     start_layer_fraction: FloatSpec = Field(
@@ -237,6 +245,9 @@ class ARA(Modifier[Parameters]):
         )
         bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
         print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
+
+        if self.settings.filter_to_refusals:
+            bad_prompts = filter_refused_prompts(model, bad_prompts, REFUSAL_MARKERS)
 
         self.good_prompt_count = len(good_prompts)
         self.bad_prompt_count = len(bad_prompts)

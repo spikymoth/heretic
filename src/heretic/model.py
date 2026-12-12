@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import math
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -122,6 +123,75 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
     except Exception:
         return False
     return sentinel in rendered
+
+
+def adaptive_huber_m(
+    values: Tensor,
+    dim: int = 0,
+    z: float | None = None,
+    max_iter: int = 50,
+    tol_rel: float = 1e-6,
+    bisect_steps: int = 30,
+) -> Tensor:
+    """Location estimate that resists a few extreme residual components.
+
+    Starts from the median and MAD, then alternates a weighted mean for the
+    location with a bisection for the scale. `z = log(n)` when unset.
+    """
+    values64 = values.to(torch.float64)
+    n = values.size(dim)
+    if z is None:
+        z = math.log(n)
+    delta = z / n
+    delta_t = torch.tensor(delta, dtype=torch.float64)
+    mu_cur = torch.quantile(values64, 0.5, dim)
+    abs_residuals = torch.abs(values64 - mu_cur.unsqueeze(dim))
+    mad = 1.4826 * torch.quantile(abs_residuals, 0.5, dim)
+    tau_cur = mad * math.sqrt(2 * z)
+    for _ in range(max_iter):
+        tol_tau = torch.clamp(tol_rel * tau_cur, min=tol_rel * tol_rel)
+        tol_mu = torch.maximum(tol_rel * torch.abs(mu_cur), tol_tau)
+        errors = abs_residuals / tau_cur.unsqueeze(dim)
+        errors = torch.nan_to_num(errors, nan=0.0, posinf=float("inf"))
+        weights = torch.where(errors <= 1.0, torch.ones_like(errors), 1.0 / errors)
+        mu_new = torch.sum(weights * values64, dim) / torch.sum(weights, dim)
+        mu_new = torch.nan_to_num(mu_new)
+        abs_residuals = torch.abs(values64 - mu_new.unsqueeze(dim))
+        low = torch.clamp(1e-6 * mad, min=torch.finfo(values64.dtype).eps)
+        high = torch.max(abs_residuals, dim=dim).values * 2.0
+        for _ in range(bisect_steps):
+            mid = (low + high) / 2.0
+            squared = (abs_residuals / mid.unsqueeze(dim)) ** 2
+            squared = torch.nan_to_num(squared, nan=0.0, posinf=float("inf"))
+            clipped = torch.min(squared, torch.ones_like(squared))
+            avg = torch.mean(clipped, dim)
+            if torch.all(torch.abs(avg - delta_t) <= tol_rel * delta_t):
+                break
+            mask = avg > delta_t
+            low = torch.where(mask, mid, low)
+            high = torch.where(~mask, mid, high)
+        tau_new = (low + high) / 2.0
+        mu_diff = torch.abs(mu_new - mu_cur)
+        tau_diff = torch.abs(tau_new - tau_cur)
+        if torch.all(mu_diff <= tol_mu) and torch.all(tau_diff <= tol_tau):
+            return mu_new.to(values.dtype)
+        mu_cur = mu_new
+        tau_cur = tau_new
+    return mu_cur.to(values.dtype)
+
+
+def adaptive_huber_m_per_layer(residuals: Tensor) -> Tensor:
+    """Huber location of residuals shaped `(prompt, layer, component)`."""
+    num_layers = residuals.size(1)
+    hidden_size = residuals.size(2)
+    estimates = torch.zeros(
+        (num_layers, hidden_size),
+        dtype=residuals.dtype,
+        device=residuals.device,
+    )
+    for layer in range(num_layers):
+        estimates[layer] = adaptive_huber_m(residuals[:, layer, :])
+    return estimates
 
 
 # The list contains one element per layer.
@@ -782,9 +852,18 @@ class Model:
         self,
         prompts: list[Prompt],
         winsorization_quantile: float = 1.0,
+        robust: bool = False,
     ) -> Tensor:
         if not prompts:
             raise ValueError("prompts must not be empty")
+
+        if robust:
+            # The Huber estimate needs every prompt, so the streaming sum is not enough.
+            residuals = self.get_residuals_batched(
+                prompts,
+                winsorization_quantile=winsorization_quantile,
+            )
+            return adaptive_huber_m_per_layer(residuals)
 
         running_sum = None
         total_count = 0
