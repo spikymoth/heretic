@@ -396,13 +396,17 @@ full_normalization_lora_rank = 3
 winsorization_quantile = 1.0
 
 # Search bounds. Fractions are in 0..1 of the last layer index and are scaled
-# when a trial is sampled. max_weight is in weight units. min_weight is a
-# fraction of the sampled max weight. A number fixes the parameter.
-direction_scope = ["global", "per layer"]
+# when a trial is sampled. max_weight and curvature are in their natural units.
+# A number fixes the parameter. A bare range applies to every component.
+# "global" interpolates one layer. "per layer" uses each layer's own direction.
+# "centered" uses the direction at that component's max weight position.
+direction_scope = ["global", "per layer", "centered"]
 direction_fraction = { low = 0.4, high = 0.9 }
 max_weight_position_fraction = { low = 0.6, high = 1.0 }
-min_weight = { low = 0.0, high = 1.0 }
-min_weight_distance_fraction = { low = 0.0, high = 0.6 }
+zero_weight_distance_fraction_forward = { low = 0.0, high = 0.6 }
+zero_weight_distance_fraction_backward = { low = 0.0, high = 0.6 }
+curvature_coefficient_forward = { low = -1.0, high = 1.0 }
+curvature_coefficient_backward = { low = -1.0, high = 1.0 }
 
 # The MLP lower bound is negative so the sampler can disable that component
 # by clamping the draw to exactly 0.

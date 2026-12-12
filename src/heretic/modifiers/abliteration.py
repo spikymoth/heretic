@@ -4,7 +4,7 @@
 import math
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import bitsandbytes.functional as BNB_F
 import torch
@@ -14,6 +14,7 @@ from optuna import Trial
 from peft.tuners.lora.layer import Linear
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     Field,
     PositiveInt,
 )
@@ -22,11 +23,10 @@ from torch import Tensor
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.parameters import (
-    CategoricalSpec,
+    ATTENTION_COMPONENT,
     ComponentFloatSpec,
     FloatRange,
-    FloatSpec,
-    floored_distance,
+    parse_component_choices,
     resolve_component,
     scale_range,
     suggest_categorical,
@@ -39,13 +39,16 @@ from heretic.utils import format_dataset_specification, print
 class WeightDistribution:
     max_weight: float
     max_weight_position: float
-    min_weight: float
-    min_weight_distance: float
+    zero_weight_distance_forward: float
+    zero_weight_distance_backward: float
+    curvature_coefficient_forward: float
+    curvature_coefficient_backward: float
+    direction_scope: str
+    direction_index: float | None
 
 
 @dataclass
 class Parameters(Serializable):
-    direction_index: float | None
     weight_distributions: dict[str, WeightDistribution]
 
     def to_dict(self) -> dict[str, Any]:
@@ -54,22 +57,22 @@ class Parameters(Serializable):
     def to_presentation_dict(self) -> dict[str, str]:
         parameters = {}
 
-        parameters["direction_index"] = (
-            "per layer"
-            if (self.direction_index is None)
-            else f"{self.direction_index:.2f}"
-        )
-
         for component, weight_distribution in self.weight_distributions.items():
             for name, value in asdict(weight_distribution).items():
-                parameters[f"{component}.{name}"] = f"{value:.2f}"
+                if isinstance(value, float):
+                    parameters[f"{component}.{name}"] = f"{value:.2f}"
+                elif value is None:
+                    parameters[f"{component}.{name}"] = (
+                        weight_distribution.direction_scope
+                    )
+                else:
+                    parameters[f"{component}.{name}"] = str(value)
 
         return parameters
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Serializable":
         return Parameters(
-            direction_index=data["direction_index"],
             weight_distributions={
                 component: WeightDistribution(**weight_distribution)
                 for component, weight_distribution in data[
@@ -77,6 +80,71 @@ class Parameters(Serializable):
                 ].items()
             },
         )
+
+
+def kernel_weight(
+    distance: float,
+    max_weight: float,
+    zero_weight_distance: float,
+    curvature_coefficient: float,
+) -> float:
+    """Weight of the ablation kernel at `distance` from the peak.
+
+    The weight is `max_weight` at distance 0 and 0 once `distance` reaches
+    `zero_weight_distance`. Curvature 0 is linear. Positive curvature flattens
+    the peak. Negative curvature makes the falloff steeper.
+    """
+    if distance == 0 or max_weight == 0:
+        return max_weight
+    if zero_weight_distance <= 0 or distance >= zero_weight_distance:
+        return 0.0
+
+    t = distance / zero_weight_distance
+    # coefficient =  0.00 -> linear
+    # coefficient =  0.25 -> flat quarter-circle
+    # coefficient = -0.25 -> steep quarter-circle
+    s = 4 * curvature_coefficient
+    if curvature_coefficient >= 0:
+        r = 2**s
+        return max_weight * (1 - t**r) ** (1 / r)
+    r = 2 ** (-s)
+    return max_weight * (1 - (1 - (1 - t) ** r) ** (1 / r))
+
+
+ComponentCategoricalSpec = Annotated[
+    dict[str, list[str]] | list[str],
+    BeforeValidator(parse_component_choices),
+]
+
+
+def resolve_choices(
+    spec: dict[str, list[str]] | list[str],
+    component: str,
+) -> list[str]:
+    if isinstance(spec, dict):
+        if component in spec:
+            return spec[component]
+        if ATTENTION_COMPONENT in spec:
+            return spec[ATTENTION_COMPONENT]
+        raise KeyError(
+            f"No direction scopes for component {component!r}, "
+            f"and no {ATTENTION_COMPONENT!r} default."
+        )
+    return spec
+
+
+def interpolate_direction(directions: Tensor, direction_index: float) -> Tensor:
+    # The index must be shifted by 1 because the first element
+    # of residual directions is the direction for the embeddings.
+    weight, index = math.modf(direction_index + 1)
+    return F.normalize(
+        directions[int(index)].lerp(
+            directions[int(index) + 1],
+            weight,
+        ),
+        p=2,
+        dim=0,
+    )
 
 
 class RowNormalization(str, Enum):
@@ -144,20 +212,21 @@ class Settings(BaseModel):
         ),
     )
 
-    direction_scope: CategoricalSpec = Field(
-        default=["global", "per layer"],
+    direction_scope: ComponentCategoricalSpec = Field(
+        default=["global", "per layer", "centered"],
         description=(
-            "Direction scopes the sampler may choose. "
-            '"global" uses one interpolated layer for every component. '
-            '"per layer" uses each layer\'s own direction.'
+            "Direction scopes the sampler may choose, per component. "
+            '"global" interpolates one layer and applies it to every layer of that component. '
+            '"per layer" uses each layer\'s own direction. '
+            '"centered" uses the direction at that component\'s max weight position.'
         ),
     )
 
-    direction_fraction: FloatSpec = Field(
+    direction_fraction: ComponentFloatSpec = Field(
         default_factory=lambda: FloatRange(low=0.4, high=0.9),
         description=(
             "Fraction of the last layer index from which a global direction is taken. "
-            "Sampled even when the scope is per layer, so the search space stays fixed."
+            "Sampled for every scope, so the search space stays fixed."
         ),
     )
 
@@ -180,16 +249,33 @@ class Settings(BaseModel):
         description="Fraction of the last layer index at which the peak weight is applied.",
     )
 
-    min_weight: ComponentFloatSpec = Field(
-        default_factory=lambda: FloatRange(low=0.0, high=1.0),
-        description="Floor of the ablation tent, as a fraction of the sampled max weight.",
-    )
-
-    min_weight_distance_fraction: ComponentFloatSpec = Field(
+    zero_weight_distance_fraction_forward: ComponentFloatSpec = Field(
         default_factory=lambda: FloatRange(low=0.0, high=0.6),
         description=(
-            "Fraction of the last layer index across which the weight falls from max_weight to min_weight. "
-            "The distance is floored at one layer."
+            "Fraction of the last layer index, toward later layers, across which the weight falls from max_weight to 0."
+        ),
+    )
+
+    zero_weight_distance_fraction_backward: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=0.0, high=0.6),
+        description=(
+            "Fraction of the last layer index, toward earlier layers, across which the weight falls from max_weight to 0."
+        ),
+    )
+
+    curvature_coefficient_forward: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=-1.0, high=1.0),
+        description=(
+            "Curvature of the falloff toward later layers. "
+            "0 is linear, positive values flatten the peak, and negative values make the falloff steeper."
+        ),
+    )
+
+    curvature_coefficient_backward: ComponentFloatSpec = Field(
+        default_factory=lambda: FloatRange(low=-1.0, high=1.0),
+        description=(
+            "Curvature of the falloff toward earlier layers. "
+            "0 is linear, positive values flatten the peak, and negative values make the falloff steeper."
         ),
     )
 
@@ -286,31 +372,7 @@ class Abliteration(Modifier[Parameters]):
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
-
-        direction_scope = suggest_categorical(
-            trial,
-            "direction_scope",
-            self.settings.direction_scope,
-        )
-
         last_layer_index = len(model.get_layers()) - 1
-
-        # Discrimination between "harmful" and "harmless" inputs is usually strongest
-        # in layers slightly past the midpoint of the layer stack. See the original
-        # abliteration paper (https://arxiv.org/abs/2406.11717) for a deeper analysis.
-        #
-        # Note that we always sample this parameter even though we only need it for
-        # the "global" direction scope. The reason is that multivariate TPE doesn't
-        # work with conditional or variable-range parameters.
-        direction_index = suggest_float(
-            trial,
-            "direction_index",
-            scale_range(self.settings.direction_fraction, last_layer_index),
-        )
-
-        if direction_scope == "per layer":
-            direction_index = None
-
         weight_distributions = {}
 
         for component in model.get_modifiable_components():
@@ -344,56 +406,90 @@ class Abliteration(Modifier[Parameters]):
                     last_layer_index,
                 ),
             )
-            # For sampling purposes, min_weight is expressed as a fraction of max_weight,
-            # again because multivariate TPE doesn't support variable-range parameters.
-            # The value is transformed into the actual min_weight value below.
-            min_weight = suggest_float(
+            # Discrimination between "harmful" and "harmless" inputs is usually strongest
+            # in layers slightly past the midpoint of the layer stack. See the original
+            # abliteration paper (https://arxiv.org/abs/2406.11717) for a deeper analysis.
+            #
+            # Sample the direction index for every scope. Multivariate TPE does not
+            # work with conditional parameters, and "centered" / "per layer" ignore it.
+            direction_scope = suggest_categorical(
                 trial,
-                f"{component}.min_weight",
-                resolve_component(self.settings.min_weight, component),
+                f"{component}.direction_scope",
+                resolve_choices(self.settings.direction_scope, component),
             )
-            min_weight_distance = floored_distance(
-                suggest_float(
-                    trial,
-                    f"{component}.min_weight_distance",
-                    scale_range(
-                        resolve_component(
-                            self.settings.min_weight_distance_fraction,
-                            component,
-                        ),
-                        last_layer_index,
-                    ),
-                )
+            direction_index = suggest_float(
+                trial,
+                f"{component}.direction_index",
+                scale_range(
+                    resolve_component(self.settings.direction_fraction, component),
+                    last_layer_index,
+                ),
             )
+            if direction_scope != "global":
+                direction_index = None
 
             weight_distributions[component] = WeightDistribution(
                 max_weight=max_weight,
                 max_weight_position=max_weight_position,
-                min_weight=(min_weight * max_weight),
-                min_weight_distance=min_weight_distance,
+                zero_weight_distance_forward=suggest_float(
+                    trial,
+                    f"{component}.zero_weight_distance_forward",
+                    scale_range(
+                        resolve_component(
+                            self.settings.zero_weight_distance_fraction_forward,
+                            component,
+                        ),
+                        last_layer_index,
+                    ),
+                ),
+                zero_weight_distance_backward=suggest_float(
+                    trial,
+                    f"{component}.zero_weight_distance_backward",
+                    scale_range(
+                        resolve_component(
+                            self.settings.zero_weight_distance_fraction_backward,
+                            component,
+                        ),
+                        last_layer_index,
+                    ),
+                ),
+                curvature_coefficient_forward=suggest_float(
+                    trial,
+                    f"{component}.curvature_coefficient_forward",
+                    resolve_component(
+                        self.settings.curvature_coefficient_forward,
+                        component,
+                    ),
+                ),
+                curvature_coefficient_backward=suggest_float(
+                    trial,
+                    f"{component}.curvature_coefficient_backward",
+                    resolve_component(
+                        self.settings.curvature_coefficient_backward,
+                        component,
+                    ),
+                ),
+                direction_scope=direction_scope,
+                direction_index=direction_index,
             )
 
-        return Parameters(
-            direction_index=direction_index,
-            weight_distributions=weight_distributions,
-        )
+        return Parameters(weight_distributions=weight_distributions)
 
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         model = ctx.get_model()
 
-        if parameters.direction_index is None:
-            residual_direction = None
-        else:
-            # The index must be shifted by 1 because the first element
-            # of residual_directions is the direction for the embeddings.
-            weight, index = math.modf(parameters.direction_index + 1)
-            residual_direction = F.normalize(
-                self.residual_directions[int(index)].lerp(
-                    self.residual_directions[int(index) + 1],
-                    weight,
-                ),
-                p=2,
-                dim=0,
+        # One direction per component. "per layer" is resolved inside the layer loop.
+        component_directions: dict[str, Tensor] = {}
+        for component, weight_distribution in parameters.weight_distributions.items():
+            if weight_distribution.direction_scope == "centered":
+                direction_index = weight_distribution.max_weight_position
+            else:
+                direction_index = weight_distribution.direction_index
+            if direction_index is None:
+                continue
+            component_directions[component] = interpolate_direction(
+                self.residual_directions,
+                direction_index,
             )
 
         # Note that some implementations of abliteration also orthogonalize
@@ -401,20 +497,26 @@ class Abliteration(Modifier[Parameters]):
         for layer_index in range(len(model.get_layers())):
             for component, modules in model.get_layer_modules(layer_index).items():
                 weight_distribution = parameters.weight_distributions[component]
+                peak = weight_distribution.max_weight_position
+                if layer_index >= peak:
+                    distance = layer_index - peak
+                    zero_weight_distance = (
+                        weight_distribution.zero_weight_distance_forward
+                    )
+                    curvature = weight_distribution.curvature_coefficient_forward
+                else:
+                    distance = peak - layer_index
+                    zero_weight_distance = (
+                        weight_distribution.zero_weight_distance_backward
+                    )
+                    curvature = weight_distribution.curvature_coefficient_backward
 
-                # Type inference fails here for some reason.
-                distance = abs(layer_index - weight_distribution.max_weight_position)
-
-                # Don't orthogonalize layers that are more than
-                # min_weight_distance away from max_weight_position.
-                if distance > weight_distribution.min_weight_distance:
-                    continue
-
-                # Interpolate linearly between max_weight and min_weight
-                # over min_weight_distance.
-                weight = weight_distribution.max_weight + (
-                    distance / weight_distribution.min_weight_distance
-                ) * (weight_distribution.min_weight - weight_distribution.max_weight)
+                weight = kernel_weight(
+                    distance,
+                    weight_distribution.max_weight,
+                    zero_weight_distance,
+                    curvature,
+                )
 
                 # A weight of 0 disables this component's ablation. reset_model() has
                 # already left the adapter at identity, so abort before the otherwise
@@ -422,12 +524,12 @@ class Abliteration(Modifier[Parameters]):
                 if weight == 0:
                     continue
 
-                if residual_direction is None:
+                if component in component_directions:
+                    layer_residual_direction = component_directions[component]
+                else:
                     # The index must be shifted by 1 because the first element
                     # of residual_directions is the direction for the embeddings.
                     layer_residual_direction = self.residual_directions[layer_index + 1]
-                else:
-                    layer_residual_direction = residual_direction
 
                 for module in modules:
                     # FIXME: This cast is potentially invalid, because the program logic
