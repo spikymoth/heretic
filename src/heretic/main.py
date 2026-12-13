@@ -66,8 +66,10 @@ import numpy as np
 import optuna
 import questionary
 import rich.traceback
+import safetensors
 import torch
 import transformers
+import transformers.modeling_utils as mu
 from huggingface_hub import HfApi, ModelCard, ModelCardData
 from lm_eval.models.huggingface import HFLM
 from optuna import Trial, TrialPruned
@@ -113,6 +115,17 @@ from .utils import (
     print_validation_error,
     upload_reproduce_folder,
 )
+
+_original_safe_open = safetensors.safe_open
+
+
+def patched_safe_open(*args, **kwargs):
+    kwargs["backend"] = "pread"  # always force it
+    return _original_safe_open(*args, **kwargs)
+
+
+safetensors.safe_open = patched_safe_open  # ty: ignore[invalid-assignment]
+mu.safe_open = patched_safe_open  # ty: ignore[invalid-assignment]
 
 
 def obtain_export_strategy(
