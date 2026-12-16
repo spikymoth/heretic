@@ -39,6 +39,18 @@ def kl_divergence_value(
     return max(0.5 * (forward + reverse).item(), 1e-6)
 
 
+def kl_objective(kl_divergence: float, exponent: float) -> float:
+    """Power the KL for Optuna.
+
+    A one-way KL can be slightly negative. Raising a negative number to a
+    non-integer power is complex, so any exponent other than 1 uses a positive
+    floor. An exponent of 1 leaves the value unchanged.
+    """
+    if exponent == 1:
+        return kl_divergence
+    return max(kl_divergence, 1e-6) ** exponent
+
+
 class Settings(BaseModel):
     prompts: DatasetSpecification = Field(
         default=SingleDatasetSpecification(
@@ -58,7 +70,7 @@ class Settings(BaseModel):
     )
 
     objective_exponent: float = Field(
-        default=1.0 / 3.0,
+        default=1.0,
         description=(
             "Exponent applied to the KL value before Optuna sees it. "
             "The printed score stays the raw KL. An exponent of 1 leaves the objective unchanged."
@@ -105,7 +117,7 @@ class KLDivergence(Scorer):
             self._baseline_logprobs,
             symmetric=self.settings.symmetric,
         )
-        objective = kl_divergence**self.settings.objective_exponent
+        objective = kl_objective(kl_divergence, self.settings.objective_exponent)
 
         return Score(
             value=kl_divergence,

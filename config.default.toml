@@ -223,11 +223,11 @@ split = "test[:100]"
 column = "text"
 
 
-# Average the forward and reverse KL, and hand Optuna the cube root.
-# The printed score stays the raw KL.
+# Average the forward and reverse KL. Optuna sees that value unchanged.
+# Set objective_exponent to scale it; the printed score stays the raw KL.
 [scorer.KLDivergence]
 symmetric = true
-objective_exponent = 0.3333333333333333
+objective_exponent = 1
 
 # Dataset of prompts used to measure KL divergence from original model.
 [scorer.KLDivergence.prompts]
