@@ -363,15 +363,16 @@ history_size = 10
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false
 
-# Search bounds. Layer and neighbor values are fractions in 0..1 and are scaled
-# to the model when a trial is sampled. Loss weights are in their natural units.
-# A number fixes the parameter. A table of low/high (and log) is a range.
+# Search bounds. Layer values are fractions in 0..1 and are scaled to the model
+# when a trial is sampled. The neighbor count is an integer range, clamped to the
+# smaller prompt set. Loss weights are in their natural units.
+# A number fixes the parameter. A table of low/high (and log, for floats) is a range.
 start_layer_fraction = { low = 0.0, high = 0.5 }
 end_layer_fraction = { low = 0.5, high = 1.0 }
 preserve_good_behavior_weight = { low = 0.0, high = 1.0 }
 steer_bad_behavior_weight = { low = 0.0001, high = 1.0, log = true }
 overcorrect_relative_weight = { low = 0.0, high = 1.3 }
-neighbor_fraction = { low = 0.0, high = 1.0 }
+neighbor_count = { low = 1, high = 15 }
 
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.ARA.good_prompts]

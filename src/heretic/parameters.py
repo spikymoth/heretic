@@ -35,6 +35,23 @@ class FloatRange(BaseModel):
         return self
 
 
+class IntRange(BaseModel):
+    """Inclusive range passed to Optuna's `suggest_int`."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    low: int
+    high: int
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> Self:
+        if self.low > self.high:
+            raise ValueError(f"low ({self.low}) must be <= high ({self.high})")
+        if self.low < 1:
+            raise ValueError(f"low ({self.low}) must be >= 1")
+        return self
+
+
 def _search_error(
     message: str,
     value: Any,
@@ -82,6 +99,24 @@ def parse_float_spec(value: Any) -> FloatRange | float:
             "A float search spec must be a number or a table with low, high, and log."
         )
     return float(value)
+
+
+def parse_int_spec(value: Any) -> IntRange | int:
+    if isinstance(value, IntRange):
+        return value
+    if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, dict):
+            try:
+                return IntRange.model_validate(value)
+            except ValidationError as error:
+                # Re-raise so a BeforeValidator keeps `low` / `high` in the location.
+                _raise_search_errors(_shifted_errors(error))
+        raise ValueError(
+            "An integer search spec must be an integer or a table with low and high."
+        )
+    if value < 1:
+        raise ValueError(f"integer search spec ({value}) must be >= 1")
+    return value
 
 
 def parse_component_float_spec(
@@ -148,6 +183,7 @@ def parse_component_choices(value: Any) -> dict[str, list[str]] | list[str]:
 
 
 FloatSpec = Annotated[FloatRange | float, BeforeValidator(parse_float_spec)]
+IntSpec = Annotated[IntRange | int, BeforeValidator(parse_int_spec)]
 ComponentFloatSpec = Annotated[
     dict[str, FloatRange | float] | FloatRange | float,
     BeforeValidator(parse_component_float_spec),
@@ -187,6 +223,35 @@ def suggest_float(trial: Trial, name: str, spec: FloatRange | float) -> float:
     if spec.low == spec.high:
         return spec.low
     return trial.suggest_float(name, spec.low, spec.high, log=spec.log)
+
+
+def suggest_int(trial: Trial, name: str, spec: IntRange | int) -> int:
+    """Sample an int, or return a fixed value without consulting the trial.
+
+    Equal endpoints are fixed. Calling `suggest_int` anyway would still create
+    a trial parameter, which changes the search space seen by multivariate TPE.
+    """
+    if not isinstance(spec, IntRange):
+        return int(spec)
+    if spec.low == spec.high:
+        return spec.low
+    return trial.suggest_int(name, spec.low, spec.high)
+
+
+def cap_int_spec(spec: IntRange | int, cap: int) -> IntRange | int:
+    """Clamp both ends of an integer spec into `1 .. cap`.
+
+    A value or range that sits entirely above the cap becomes the fixed cap.
+    """
+    if cap < 1:
+        raise ValueError("neighbor cap must be positive")
+    if isinstance(spec, IntRange):
+        low = min(spec.low, cap)
+        high = min(spec.high, cap)
+        if low == high:
+            return low
+        return IntRange(low=low, high=high)
+    return min(spec, cap)
 
 
 def suggest_categorical(trial: Trial, name: str, choices: list[str]) -> str:
@@ -235,11 +300,3 @@ def _round_layer_index(value: float, layer_count: int) -> int:
 def floored_distance(value: float) -> float:
     """Keep a layer distance from collapsing to nothing."""
     return max(value, 1.0)
-
-
-def scaled_neighbor_count(value: float, cap: int) -> int:
-    """Round a draw on `0 .. cap` into `1 .. cap`."""
-    if cap < 1:
-        raise ValueError("neighbor cap must be positive")
-    count = round(value)
-    return min(max(count, 1), cap)

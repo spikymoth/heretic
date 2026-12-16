@@ -26,10 +26,13 @@ from heretic.modifier import Context, Modifier, Serializable
 from heretic.parameters import (
     FloatRange,
     FloatSpec,
+    IntRange,
+    IntSpec,
+    cap_int_spec,
     layer_window,
     scale_range,
-    scaled_neighbor_count,
     suggest_float,
+    suggest_int,
 )
 from heretic.scorers.keyword_rate import (
     REFUSAL_MARKERS,
@@ -159,11 +162,11 @@ class Settings(BaseModel):
         ),
     )
 
-    neighbor_fraction: FloatSpec = Field(
-        default_factory=lambda: FloatRange(low=0.0, high=1.0),
+    neighbor_count: IntSpec = Field(
+        default_factory=lambda: IntRange(low=1, high=15),
         description=(
-            "Fraction of min(15, good prompt count, bad prompt count) used as the neighbor count. "
-            "The result is rounded and clamped to at least 1."
+            "Number of nearest neighbors used in the ARA loss. "
+            "Sampled from this range, then clamped to the smaller of the good and bad prompt counts."
         ),
     )
 
@@ -302,22 +305,17 @@ class ARA(Modifier[Parameters]):
             "overcorrect_relative_weight",
             self.settings.overcorrect_relative_weight,
         )
-        # The nearest neighbors are selected from the outputs for the good and bad prompts,
-        # which contain one vector per prompt, so there can't be more neighbors than prompts.
-        # The fraction is of this cap, not of the raw prompt count: scaling by the prompt
-        # count would pile nearly every sample onto the cap of 15.
-        neighbor_cap = min(15, self.good_prompt_count, self.bad_prompt_count)
-        if neighbor_cap < 1:
+        # Neighbors are chosen from one vector per prompt, so the count cannot
+        # exceed the smaller prompt set. The configured range is clamped to that.
+        prompt_cap = min(self.good_prompt_count, self.bad_prompt_count)
+        if prompt_cap < 1:
             raise ValueError(
                 "ARA needs at least one good prompt and one bad prompt to choose a neighbor count."
             )
-        neighbor_count = scaled_neighbor_count(
-            suggest_float(
-                trial,
-                "neighbor_count",
-                scale_range(self.settings.neighbor_fraction, neighbor_cap),
-            ),
-            neighbor_cap,
+        neighbor_count = suggest_int(
+            trial,
+            "neighbor_count",
+            cap_int_spec(self.settings.neighbor_count, prompt_cap),
         )
 
         return Parameters(

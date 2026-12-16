@@ -12,14 +12,17 @@ from heretic.parameters import (
     ComponentFloatSpec,
     FloatRange,
     FloatSpec,
+    IntRange,
+    IntSpec,
+    cap_int_spec,
     floored_distance,
     layer_window,
     parse_component_choices,
     resolve_component,
     scale_range,
-    scaled_neighbor_count,
     suggest_categorical,
     suggest_float,
+    suggest_int,
 )
 from heretic.utils import format_validation_location
 
@@ -38,6 +41,10 @@ class FakeTrial:
     ) -> float:
         self.calls.append(("float", name, low, high, log))
         return (low + high) / 2
+
+    def suggest_int(self, name: str, low: int, high: int) -> int:
+        self.calls.append(("int", name, low, high))
+        return low
 
     def suggest_categorical(self, name: str, choices: list[str]) -> str:
         self.calls.append(("categorical", name, tuple(choices)))
@@ -158,11 +165,54 @@ class ParameterSpecTests(unittest.TestCase):
         self.assertEqual(floored_distance(0.4), 1.0)
         self.assertEqual(floored_distance(2.5), 2.5)
 
-    def test_neighbor_count_is_a_fraction_of_the_cap(self) -> None:
-        self.assertEqual(scaled_neighbor_count(0.0, 15), 1)
-        self.assertEqual(scaled_neighbor_count(7.5, 15), 8)
-        self.assertEqual(scaled_neighbor_count(15.0, 15), 15)
-        self.assertEqual(scaled_neighbor_count(0.2, 1), 1)
+    def test_int_range_rejects_inverted_and_nonpositive_bounds(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "must be <="):
+            IntRange(low=4, high=1)
+        with self.assertRaisesRegex(ValidationError, "must be >="):
+            IntRange(low=0, high=15)
+
+    def test_int_spec_accepts_a_fixed_value_and_a_range(self) -> None:
+        class CountModel(BaseModel):
+            count: IntSpec
+
+        fixed = CountModel.model_validate({"count": 8})
+        ranged = CountModel.model_validate({"count": {"low": 1, "high": 15}})
+
+        self.assertEqual(fixed.count, 8)
+        self.assertEqual(ranged.count, IntRange(low=1, high=15))
+
+        with self.assertRaisesRegex(ValidationError, "must be >= 1"):
+            CountModel.model_validate({"count": 0})
+        with self.assertRaisesRegex(ValidationError, "integer or a table"):
+            CountModel.model_validate({"count": True})
+
+    def test_suggest_int_skips_the_trial_for_a_fixed_value_and_a_collapsed_range(
+        self,
+    ) -> None:
+        trial = FakeTrial()
+
+        self.assertEqual(suggest_int(cast(Trial, trial), "fixed", 8), 8)
+        collapsed = suggest_int(
+            cast(Trial, trial),
+            "collapsed",
+            IntRange(low=4, high=4),
+        )
+        self.assertEqual(collapsed, 4)
+        self.assertEqual(trial.calls, [])
+
+        self.assertEqual(
+            suggest_int(cast(Trial, trial), "neighbors", IntRange(low=1, high=15)),
+            1,
+        )
+        self.assertEqual(trial.calls, [("int", "neighbors", 1, 15)])
+
+    def test_cap_int_spec_clips_to_the_prompt_count(self) -> None:
+        wide = IntRange(low=1, high=15)
+        self.assertEqual(cap_int_spec(wide, 400), wide)
+        self.assertEqual(cap_int_spec(wide, 4), IntRange(low=1, high=4))
+        self.assertEqual(cap_int_spec(IntRange(low=10, high=20), 4), 4)
+        self.assertEqual(cap_int_spec(20, 4), 4)
+        self.assertEqual(cap_int_spec(20, 400), 20)
 
     def test_invalid_specs_keep_the_component_and_field_in_the_location(self) -> None:
         with self.assertRaises(ValidationError) as caught:
