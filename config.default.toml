@@ -354,11 +354,22 @@ n_optimization_steps = 5
 # Learning rate to use in the L-BFGS optimizer.
 learning_rate = 1.0
 
-# Maximum number of (inner) iterations to perform per (outer) L-BFGS optimization step.
+# Maximum number of inner L-BFGS iterations for each tail step.
+# A peak chunk is also capped at this value.
 max_iter = 20
+
+# Inner iterations per L-BFGS call while the per-iteration loss drop is still
+# at least as large as the previous chunk. Capped by max_iter.
+probe_iter = 20
 
 # Number of past updates to store for approximating the Hessian matrix in the L-BFGS optimizer.
 history_size = 10
+
+# Fraction of the peak chunks' total loss drop, spread across max_iter, used as
+# L-BFGS tolerance_change for the remaining steps. Peak chunks keep PyTorch's
+# default tolerance. A chunk that stops inside both iteration and evaluation
+# caps ends optimization for that module.
+tolerance_change_fraction = 0.01
 
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false

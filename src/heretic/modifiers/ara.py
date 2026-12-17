@@ -115,12 +115,34 @@ class Settings(BaseModel):
 
     max_iter: PositiveInt = Field(
         default=20,
-        description="Maximum number of (inner) iterations to perform per (outer) L-BFGS optimization step.",
+        description=(
+            "Maximum number of inner L-BFGS iterations for each tail step. "
+            "A peak chunk is also capped at this value."
+        ),
+    )
+
+    probe_iter: PositiveInt = Field(
+        default=20,
+        description=(
+            "Inner iterations per L-BFGS call while the per-iteration loss drop "
+            "is still at least as large as the previous chunk. Capped by max_iter."
+        ),
     )
 
     history_size: PositiveInt = Field(
         default=10,
         description="Number of past updates to store for approximating the Hessian matrix in the L-BFGS optimizer.",
+    )
+
+    tolerance_change_fraction: float = Field(
+        default=0.01,
+        gt=0,
+        description=(
+            "Fraction of the peak chunks' total loss drop, spread across max_iter, "
+            "used as L-BFGS tolerance_change for the remaining steps. Peak chunks "
+            "keep PyTorch's default tolerance. A chunk that stops inside both "
+            "iteration and evaluation caps ends optimization for that module."
+        ),
     )
 
     print_loss: bool = Field(
@@ -480,12 +502,105 @@ class ARA(Modifier[Parameters]):
                             lora_B.grad[frozen_rows] = 0
                         return loss
 
+                    # Grad is disabled for the whole run. LBFGS turns it back on
+                    # only around the closure it calls itself, so a loss read
+                    # outside step() must not call backward.
+                    def loss_value() -> float:
+                        with torch.no_grad():
+                            if frozen_rows is not None:
+                                lora_B.data[frozen_rows] = 0
+                            return objective(lora_A, lora_B).item()
+
+                    # Counters live on the first parameter and accumulate across
+                    # outer steps, so each step's work is the difference.
+                    # step() returns the loss from before its updates.
+                    group = optimizer.param_groups[0]
+                    state = optimizer.state[lora_A]
+                    # Peak chunks stay on PyTorch's default tolerance. A full
+                    # chunk that drops less per iteration than the previous one
+                    # ends the peak, and the tail uses max_iter with a tolerance
+                    # taken from the combined drop.
+                    chunk_limit = min(
+                        self.settings.probe_iter,
+                        self.settings.max_iter,
+                    )
+                    probing = True
+                    previous_rate: float | None = None
+                    combined_drop = 0.0
+                    combined_iters = 0
+                    last_step = 0
                     for step in range(self.settings.n_optimization_steps):
+                        last_step = step + 1
+                        in_peak = probing
+                        if probing:
+                            group["max_iter"] = chunk_limit
+                            group["max_eval"] = chunk_limit * 5 // 4
+                        iters_before = state.get("n_iter", 0)
+                        evals_before = state.get("func_evals", 0)
                         loss = optimizer.step(closure)
-                        if self.settings.print_loss:
-                            print(
-                                f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss.item():.6f}"
+                        iters = state.get("n_iter", 0) - iters_before
+                        evals = state.get("func_evals", 0) - evals_before
+                        step_max_iter = group["max_iter"]
+                        step_max_eval = group["max_eval"]
+                        # The tail does not use this drop, and the closure is
+                        # the expensive part of a one-iteration step.
+                        drop = loss.item() - loss_value() if in_peak else 0.0
+                        tolerance_change = None
+                        stop = False
+                        if in_peak:
+                            # iters == 0 is the gradient check before the loop.
+                            # An evaluation count past the cap is still the cap:
+                            # a line search can overshoot it by one evaluation.
+                            hit_cap = iters >= chunk_limit or (
+                                iters > 0 and evals >= step_max_eval
                             )
+                            if not hit_cap:
+                                stop = True
+                            else:
+                                rate = drop / iters
+                                combined_drop += drop
+                                combined_iters += iters
+                                peaked = (
+                                    previous_rate is not None and rate < previous_rate
+                                )
+                                previous_rate = rate
+                                if peaked and combined_drop > 0:
+                                    # Spread the measured drop across the tail budget.
+                                    # The probe length cancels: this is the
+                                    # per-iteration rate times combined_iters / max_iter.
+                                    tolerance_change = (
+                                        self.settings.tolerance_change_fraction
+                                        * combined_drop
+                                        / self.settings.max_iter
+                                    )
+                                    group["tolerance_change"] = tolerance_change
+                                    group["max_iter"] = self.settings.max_iter
+                                    group["max_eval"] = self.settings.max_iter * 5 // 4
+                                    probing = False
+                                elif peaked:
+                                    stop = True
+                        if self.settings.print_loss:
+                            message = (
+                                f"\\[{layer_index}/{component}/{module_index}] "
+                                f"Step: {step + 1}, Loss: {loss.item():.6f}, "
+                                f"Iters: {iters}/{step_max_iter}, "
+                                f"Evals: {evals}/{step_max_eval}"
+                            )
+                            if in_peak and iters > 0:
+                                message += f", Drop/iter: {drop / iters:.3e}"
+                            if tolerance_change is not None:
+                                message += f", Tolerance: {tolerance_change:.3e}"
+                            print(message)
+                        if stop:
+                            break
+
+                    # The last step's return value is the loss at its start.
+                    if self.settings.print_loss:
+                        print(
+                            f"\\[{layer_index}/{component}/{module_index}] "
+                            f"After step {last_step}, "
+                            f"Loss: {loss_value():.6f}"
+                        )
 
                     # Free the gradient buffers accumulated during optimization.
                     # Without this, they persist on the model (one full-size gradient
