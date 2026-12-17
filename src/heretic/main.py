@@ -749,6 +749,7 @@ def run():
         modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
+        empty_cache()
         print("* Evaluating...")
         scores = evaluator.get_scores()
         objective_values = evaluator.get_objective_values(scores)
@@ -1045,6 +1046,7 @@ def run():
                     trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
                 )
                 modifier.modify_model(ctx, parameters)
+                empty_cache()
 
             reset_trial_model()
 
